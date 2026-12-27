@@ -57,8 +57,21 @@ export function createOandaH4({ env = process.env, fetcher = fetch, clock = Date
   const cache = new Map(), pending = new Map()
   let account = env.OANDA_ACCOUNT, accountJob = null
   async function getJson(path) {
-    const r = await fetcher(host + path, { headers: { authorization: `Bearer ${env.OANDA_TOKEN}` }, signal: AbortSignal.timeout(8000) })
-    if (!r.ok) throw new Error(`OANDA H4 HTTP ${r.status}`)
+    // Retry an isolated gateway failure once, only on these read-only requests.
+    // Share the original timeout and respect the Worker's outbound budget.
+    const signal = AbortSignal.timeout(8000)
+    const request = () => fetcher(host + path, { headers: { authorization: `Bearer ${env.OANDA_TOKEN}` }, signal })
+    let r = await request()
+    if ([502, 503, 504, 520, 522, 524].includes(r.status) && !r.headers?.has('retry-after')) {
+      await r.body?.cancel().catch(() => {})
+      await new Promise(resolve => setTimeout(resolve, 500))
+      signal.throwIfAborted()
+      r = await request()
+    }
+    if (!r.ok) {
+      await r.body?.cancel().catch(() => {})
+      throw new Error(`OANDA H4 HTTP ${r.status}`)
+    }
     return r.json()
   }
   async function getAccount() {
@@ -99,6 +112,9 @@ export function createOandaH4({ env = process.env, fetcher = fetch, clock = Date
         cache.set(instrument, entry)
         return entry
       } catch (e) {
+        // The Worker ran out of requests and is already rotating its window.
+        // Leave the cache untouched so the next pass can retry immediately.
+        if (e.retrySafe) throw e
         // Never substitute Capital.com/Dukascopy or stale candles on an API error.
         const entry = { checkedAt: clock(), error: true, snapshot: null }
         cache.set(instrument, entry)
@@ -201,7 +217,11 @@ export function createH4Runner({ getSettings, source, allowed, claim, deliver, c
           } catch (e) { onError(`[h4] ${e.message}`) }
         }
       }
-    } catch (e) { onError(`[h4] ${e.message}`) }
+    } catch (e) {
+      // Propagate a deferred read to housekeeping. Delivery has its own catch.
+      if (e.retrySafe) throw e
+      onError(`[h4] ${e.message}`)
+    }
     finally { busy = false }
   }
 }

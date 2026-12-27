@@ -105,6 +105,93 @@ test('broker reports holiday/session break: no pre-close reminders', async () =>
   const result = await fixture({tradeable:false}).source.get(['GER40'])
   assert.equal(result.GER40.status,'waiting'); assert.equal(result.GER40.active,null)
 })
+test('budget rotation retries H4 immediately, without a false outage or duplicate delivery', async () => {
+  let now = close - 5 * 60000, budget = 3
+  const errors = [], sent = [], claimed = new Set()
+  const source = createOandaH4({
+    env: { OANDA_TOKEN: 'test', PRICE_SOURCE: 'oanda' }, clock: () => now,
+    onError: e => errors.push(e),
+    fetcher: async url => {
+      if (--budget < 0) throw Object.assign(new Error('outbound_budget_deferred'), { retrySafe: true })
+      const u = new URL(url)
+      const json = u.pathname.endsWith('/accounts') ? { accounts: [{ id: 'test' }] }
+        : u.pathname.endsWith('/pricing') ? { prices: [{ instrument: u.searchParams.get('instruments'), tradeable: true }] }
+        : { instrument: u.pathname.split('/')[3], granularity: 'H4', candles: [raw(iso(start), now >= close)] }
+      return { ok: true, json: async () => json }
+    }
+  })
+  const board = createH4StatusBoard({ clock: () => now })
+  const run = createH4Runner({
+    source: { get: async syms => board.record(await source.get(syms)) },
+    getSettings: () => ({ u: prefs }), allowed: () => true, clock: () => now,
+    claim: async key => !claimed.has(key) && Boolean(claimed.add(key)),
+    deliver: async (_, text) => sent.push(text), onError: e => errors.push(e)
+  })
+  await assert.rejects(run(), { retrySafe: true })
+  assert.deepEqual(board.current(), {})
+  assert.deepEqual(sent, [])
+  budget = 20
+  now += 100
+  await run()
+  await run()
+  assert.deepEqual(board.current(), { EURUSD: 'live', GBPUSD: 'live' })
+  assert.equal(sent.length, 2)
+  assert.ok(sent.every(t => t.includes('5 min reminder')))
+  now = close + 1000
+  budget = 0
+  await assert.rejects(run(), { retrySafe: true })
+  assert.deepEqual(board.current(), { EURUSD: 'live', GBPUSD: 'live' })
+  assert.equal(sent.length, 2)
+  budget = 20
+  now += 100
+  await run()
+  await run()
+  assert.equal(sent.length, 4)
+  assert.ok(sent.slice(2).every(t => t.includes('Candle closed')))
+  assert.deepEqual(errors, [])
+})
+test('one transient gateway error retries only the affected H4 request within the same deadline', async () => {
+  const signals = [], errors = []
+  let pricing = 0
+  const source = createOandaH4({
+    env: { OANDA_TOKEN: 'test', OANDA_ACCOUNT: 'test', PRICE_SOURCE: 'oanda' },
+    clock: () => close - 60000, onError: e => errors.push(e),
+    fetcher: async (url, { signal }) => {
+      if (url.includes('/pricing?')) {
+        pricing++
+        return Response.json({ prices: [{ instrument: 'EUR_USD', tradeable: true }] })
+      }
+      signals.push(signal)
+      if (signals.length === 1) return new Response('bad gateway', { status: 520 })
+      return Response.json({ instrument: 'EUR_USD', granularity: 'H4', candles: [raw(iso(start))] })
+    }
+  })
+  const state = (await source.get(['EURUSD'])).EURUSD
+  assert.equal(state.status, 'live')
+  assert.equal(state.active.close, close)
+  assert.equal(pricing, 1)
+  assert.equal(signals.length, 2)
+  assert.equal(signals[0], signals[1])
+  assert.deepEqual(errors, [])
+})
+test('persistent gateway errors stop after one retry, and auth or throttling errors do not retry immediately', async () => {
+  for (const [status, headers, expected] of [[520, {}, 2], [401, {}, 1], [429, {}, 1], [503, { 'Retry-After': '60' }, 1]]) {
+    let attempts = 0
+    const source = createOandaH4({
+      env: { OANDA_TOKEN: 'test', OANDA_ACCOUNT: 'test', PRICE_SOURCE: 'oanda' },
+      clock: () => close - 60000, onError: () => {},
+      fetcher: async url => {
+        if (url.includes('/pricing?')) return Response.json({ prices: [{ instrument: 'EUR_USD', tradeable: true }] })
+        attempts++
+        return new Response('error', { status, headers })
+      }
+    })
+    const result = (await source.get(['EURUSD'])).EURUSD
+    assert.equal(result.status, 'unavailable')
+    assert.equal(result.active, null)
+    assert.equal(attempts, expected)
+  }
+})
 test('network failure disables H4 rather than using stale or other broker candles', async () => {
   const result = await fixture({fail:true}).source.get(['EURUSD'])
   assert.equal(result.EURUSD.status,'unavailable'); assert.equal(result.EURUSD.active,null)
